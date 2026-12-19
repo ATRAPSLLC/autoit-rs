@@ -930,8 +930,8 @@ fn parse_one(
     } else {
         0
     };
-    let creation_time = reader.read_u64_le()?;
-    let last_write_time = reader.read_u64_le()?;
+    let creation_time = reader.read_filetime()?;
+    let last_write_time = reader.read_filetime()?;
 
     let encrypted_len = usize::try_from(compressed_size).map_err(|_err| Error::limit_exceeded())?;
     if encrypted_len > limits.max_encrypted_blob_size {
@@ -1348,8 +1348,8 @@ mod tests {
             adler32(data).ok_or_else(|| "adler failed".to_string())?,
             0xa685,
         );
-        append_u64(out, creation_time);
-        append_u64(out, last_write_time);
+        append_filetime(out, creation_time);
+        append_filetime(out, last_write_time);
         append_encrypted(out, data, Encoding::Ea06, 0x2477)
     }
 
@@ -1421,8 +1421,8 @@ mod tests {
             adler32(data).ok_or_else(|| "adler failed".to_string())?,
             0xc3d2,
         );
-        append_u64(out, creation_time);
-        append_u64(out, last_write_time);
+        append_filetime(out, creation_time);
+        append_filetime(out, last_write_time);
         append_encrypted(out, data, Encoding::Ea05, 0x22af)
     }
 
@@ -1461,8 +1461,11 @@ mod tests {
         out.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn append_u64(out: &mut Vec<u8>, value: u64) {
-        out.extend_from_slice(&value.to_le_bytes());
+    fn append_filetime(out: &mut Vec<u8>, value: u64) {
+        let high = (value >> 32) as u32;
+        let low = (value & 0xffff_ffff) as u32;
+        out.extend_from_slice(&high.to_le_bytes());
+        out.extend_from_slice(&low.to_le_bytes());
     }
 
     fn utf16_len(value: &str) -> Result<u32, String> {
