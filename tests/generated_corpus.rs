@@ -367,6 +367,67 @@ fn ea04_recovers_plaintext_script_source() -> Result<(), String> {
     Ok(())
 }
 
+/// Verifies AU3 FILETIME high/low dword decoding and PE32 vs PE32+ bitness
+/// detection against real compiled fixtures.
+#[test]
+fn corpus_decodes_valid_filetimes_and_pe_bitness() -> Result<(), String> {
+    let a3x_path = Path::new(DIR).join("v33180.a3x");
+    if !a3x_path.exists() {
+        return Ok(());
+    }
+    let a3x_bin = AutoItBinary::try_parse(
+        fs::read(&a3x_path)
+            .map_err(|err| err.to_string())?
+            .as_slice(),
+    )
+    .map_err(|err| err.to_string())?;
+    eq("v33180.a3x", "pe_is_64bit", a3x_bin.pe_is_64bit(), None)?;
+    let script = a3x_bin.scripts().first().ok_or("missing script")?;
+    // 2020-01-01 .. 2035-01-01 in Windows FILETIME (100ns ticks since 1601).
+    let ft_2020 = 132_223_104_000_000_000u64;
+    let ft_2035 = 136_957_248_000_000_000u64;
+    if !(ft_2020..=ft_2035).contains(&script.creation_time()) {
+        return Err(format!(
+            "v33180.a3x creation_time out of 2020..2035 range: {:#x}",
+            script.creation_time()
+        ));
+    }
+
+    let x86_path = Path::new(DIR).join("v33180_def.exe");
+    let x86_bin = AutoItBinary::try_parse(
+        fs::read(&x86_path)
+            .map_err(|err| err.to_string())?
+            .as_slice(),
+    )
+    .map_err(|err| err.to_string())?;
+    eq(
+        "v33180_def.exe",
+        "pe_is_64bit",
+        x86_bin.pe_is_64bit(),
+        Some(false),
+    )?;
+    eq(
+        "v33180_def.exe",
+        "payload_stream_offsets",
+        x86_bin.container().payload_stream_offsets().len(),
+        1,
+    )?;
+
+    let x64_path = Path::new(DIR).join("v33180_x64.exe");
+    let x64_bin = AutoItBinary::try_parse(
+        fs::read(&x64_path)
+            .map_err(|err| err.to_string())?
+            .as_slice(),
+    )
+    .map_err(|err| err.to_string())?;
+    eq(
+        "v33180_x64.exe",
+        "pe_is_64bit",
+        x64_bin.pe_is_64bit(),
+        Some(true),
+    )
+}
+
 fn eq<T>(file: &str, what: &str, actual: T, expected: T) -> Result<(), String>
 where
     T: core::fmt::Debug + PartialEq,

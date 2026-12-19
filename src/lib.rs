@@ -84,7 +84,7 @@ pub use format::{
 };
 pub use script::{Script, ScriptDecodeError, ScriptKind, ScriptText, ScriptTextEncoding};
 pub use strings::{StringEncoding, StringFinding};
-pub use token::{Token, TokenError, TokenStream};
+pub use token::{Token, TokenError, TokenSpan, TokenStream};
 
 /// High-level view of an AutoIt payload.
 ///
@@ -97,6 +97,7 @@ pub use token::{Token, TokenError, TokenStream};
 #[derive(Debug, Clone)]
 pub struct AutoItBinary {
     input_kind: InputKind,
+    pe_is_64bit: Option<bool>,
     encoding: Option<Encoding>,
     container: ContainerInfo,
     observations: ObservationLog,
@@ -125,6 +126,7 @@ impl AutoItBinary {
     /// [`Error::recognition_failure`] to distinguish the cause.
     pub fn try_parse(data: &[u8]) -> Result<Self, Error> {
         let raw = container::raw::scan(data);
+        let pe_is_64bit = container::pe::pe_is_64bit(data);
         let pe_resource = container::pe::find_script_resource(data);
         let loose_version = loose_autoit_version_marker(data);
         let packed_marker = packed_marker(data);
@@ -178,9 +180,12 @@ impl AutoItBinary {
             });
             if let Some(offset) = resource.stream_offset() {
                 observations.push(Observation::PayloadStreamStartFound { offset });
-                if first_file_record_matches(data, offset, Encoding::Ea06) {
+                let res_enc = raw
+                    .filter(|scan| scan.payload_offset() == offset)
+                    .map_or(Encoding::Ea06, container::raw::RawScan::encoding);
+                if first_file_record_matches(data, offset, res_enc) {
                     observations.push(Observation::FirstFileRecordDecrypted {
-                        encoding: Encoding::Ea06,
+                        encoding: res_enc,
                         offset,
                     });
                 }
@@ -194,14 +199,18 @@ impl AutoItBinary {
                 encoding: raw.encoding(),
                 offset: raw.version_offset(),
             });
-            observations.push(Observation::PayloadStreamStartFound {
-                offset: raw.payload_offset(),
-            });
-            if first_file_record_matches(data, raw.payload_offset(), raw.encoding()) {
-                observations.push(Observation::FirstFileRecordDecrypted {
-                    encoding: raw.encoding(),
+            let same_as_pe = pe_resource.and_then(container::pe::ScriptResource::stream_offset)
+                == Some(raw.payload_offset());
+            if !same_as_pe {
+                observations.push(Observation::PayloadStreamStartFound {
                     offset: raw.payload_offset(),
                 });
+                if first_file_record_matches(data, raw.payload_offset(), raw.encoding()) {
+                    observations.push(Observation::FirstFileRecordDecrypted {
+                        encoding: raw.encoding(),
+                        offset: raw.payload_offset(),
+                    });
+                }
             }
         } else if let Some(offset) = jb01_stream_offset {
             // Checked before EA04: JB01's GUID + marker byte is a specific
@@ -230,24 +239,28 @@ impl AutoItBinary {
             .or_else(|| first_file_encoding(observations.entries()))
             .or_else(|| loose_version.map(|version| version.encoding));
 
-        let (records, record_diagnostics) = encoding
-            .zip(first_stream_offset(observations.entries()))
-            .map_or_else(
-                || Ok::<(Vec<Record>, Vec<RecordParseDiagnostic>), Error>((Vec::new(), Vec::new())),
-                |(record_encoding, offset)| {
+        let mut records = Vec::new();
+        let mut record_diagnostics = Vec::new();
+        if let Some(record_encoding) = encoding {
+            let mut seen_offsets = Vec::new();
+            for entry in observations.entries() {
+                if let Observation::PayloadStreamStartFound { offset } = *entry
+                    && !seen_offsets.contains(&offset)
+                {
+                    seen_offsets.push(offset);
                     let record_report = au3::parse_records_partial(
                         data,
                         offset,
                         record_encoding,
                         au3::Limits::default(),
                     )?;
-                    let diagnostics = match record_report.diagnostic() {
-                        Some(diagnostic) => vec![diagnostic],
-                        None => Vec::new(),
-                    };
-                    Ok((record_report.into_records(), diagnostics))
-                },
-            )?;
+                    if let Some(diagnostic) = record_report.diagnostic() {
+                        record_diagnostics.push(diagnostic);
+                    }
+                    records.extend(record_report.into_records());
+                }
+            }
+        }
         if let Some(record) = records.first()
             && let Some(subtype) = known_subtype(record.subtype())
         {
@@ -264,6 +277,7 @@ impl AutoItBinary {
 
         Ok(Self {
             input_kind,
+            pe_is_64bit,
             encoding,
             container: ContainerInfo::from_observations(
                 input_kind,
@@ -288,6 +302,13 @@ impl AutoItBinary {
     #[must_use]
     pub const fn input_kind(&self) -> InputKind {
         self.input_kind
+    }
+
+    /// Returns whether the outer PE container is 64-bit (`Some(true)` for PE32+,
+    /// `Some(false)` for PE32), or `None` for non-PE inputs (`.a3x` / raw streams).
+    #[must_use]
+    pub const fn pe_is_64bit(&self) -> Option<bool> {
+        self.pe_is_64bit
     }
 
     /// Returns the recognized AutoIt payload encoding, if known.
@@ -537,26 +558,6 @@ fn first_file_record_matches(data: &[u8], offset: usize, encoding: Encoding) -> 
         Encoding::Ea06 => crypto::lame::decrypt(marker, 0x18ee),
     };
     decrypted.is_some_and(|bytes| bytes == b"FILE")
-}
-
-/// Returns the offset where the AU3 record stream is expected to begin.
-///
-/// # Arguments
-///
-/// * `observations` - Observations collected in [`ObservationLog`], scanned in
-///   recording order.
-///
-/// # Returns
-///
-/// The offset from the first [`Observation::PayloadStreamStartFound`] observation,
-/// or `None` when no payload stream start was recorded.
-fn first_stream_offset(observations: &[Observation]) -> Option<usize> {
-    observations
-        .iter()
-        .find_map(|observation| match observation {
-            Observation::PayloadStreamStartFound { offset } => Some(*offset),
-            _ => None,
-        })
 }
 
 /// Returns the encoding proven by the first decrypted `FILE` record marker.

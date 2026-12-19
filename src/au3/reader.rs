@@ -93,21 +93,23 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
-    /// Reads a little-endian `u64` and advances the cursor by eight bytes.
+    /// Reads an AU3 `FILETIME` value and advances the cursor by eight bytes.
     ///
-    /// Composed from two little-endian `u32` reads, low half first.
+    /// AutoIt AU3 record headers serialize Windows `FILETIME` as two little-endian
+    /// `u32` dwords with the **high** dword first and the **low** dword second.
     ///
     /// # Returns
     ///
-    /// The decoded little-endian `u64` at the cursor.
+    /// The combined 64-bit Windows `FILETIME` (100-nanosecond intervals since
+    /// 1601-01-01 UTC).
     ///
     /// # Errors
     ///
     /// Returns [`Error::truncated`] when fewer than eight bytes remain at the cursor.
-    pub fn read_u64_le(&mut self) -> Result<u64, Error> {
-        let low = u64::from(self.read_u32_le()?);
+    pub fn read_filetime(&mut self) -> Result<u64, Error> {
         let high = u64::from(self.read_u32_le()?);
-        Ok(low | (high << 32))
+        let low = u64::from(self.read_u32_le()?);
+        Ok((high << 32) | low)
     }
 
     /// Reads `len` bytes and advances the cursor past them.

@@ -172,6 +172,37 @@ struct ResourceData {
     stream_offset: Option<usize>,
 }
 
+/// Detects whether `data` is a PE32 (`Some(false)`) or PE32+ (`Some(true)`)
+/// executable from its optional header magic (`0x10b` vs `0x20b`).
+///
+/// Works even when the PE file has no resource directory.
+///
+/// # Arguments
+///
+/// * `data` - the full file bytes.
+///
+/// # Returns
+///
+/// `Some(true)` for PE32+ (64-bit), `Some(false)` for PE32 (32-bit), or `None`
+/// when `data` is not a valid PE with a recognized optional header magic.
+#[must_use]
+pub fn pe_is_64bit(data: &[u8]) -> Option<bool> {
+    if !data.starts_with(b"MZ") {
+        return None;
+    }
+    let pe_offset = usize::try_from(read_u32_le(data, IMAGE_DOS_E_LFANEW_OFFSET)?).ok()?;
+    let pe_sig_end = pe_offset.checked_add(PE_SIGNATURE.len())?;
+    if data.get(pe_offset..pe_sig_end)? != PE_SIGNATURE {
+        return None;
+    }
+    let optional_header_offset = pe_sig_end.checked_add(FILE_HEADER_SIZE)?;
+    match read_u16_le(data, optional_header_offset)? {
+        OPTIONAL_MAGIC_PE32 => Some(false),
+        OPTIONAL_MAGIC_PE32_PLUS => Some(true),
+        _ => None,
+    }
+}
+
 /// Finds `RT_RCDATA/SCRIPT` in a PE file.
 ///
 /// Parses the PE headers via [`parse_pe`], locates the resource directory, and
@@ -416,7 +447,7 @@ impl ResourceDirectory {
         self.entries(data).find(|entry| {
             entry
                 .name(resource_base, data)
-                .is_some_and(|candidate| candidate == name)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
         })
     }
 

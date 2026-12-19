@@ -1,5 +1,7 @@
 //! Static token lookup tables.
 
+use std::{cmp::Ordering, sync::LazyLock};
+
 /// Keyword names indexed by token id.
 pub const KEYWORDS: &[&str] = &[
     "",
@@ -564,6 +566,26 @@ pub const MACROS: &[&str] = &[
     "YEAR",
 ];
 
+/// Legacy AutoIt v3.2.x built-in functions retained for name canonicalization
+/// without shifting [`FUNCTIONS_BY_ID`] indices.
+pub const LEGACY_FUNCTIONS: &[&str] = &[
+    "AdlibDisable",
+    "AdlibEnable",
+    "PluginClose",
+    "PluginOpen",
+    "RunAsSet",
+];
+
+/// Legacy AutoIt v3.2.x macro names retained for canonicalization without
+/// perturbing [`MACROS`].
+pub const LEGACY_MACROS: &[&str] = &[
+    "AutoItUnicode",
+    "InetGetActive",
+    "InetGetBytesRead",
+    "ProcessorArch",
+    "Unicode",
+];
+
 /// Returns the keyword name for a numeric id.
 ///
 /// The id is used directly as an index into [`KEYWORDS`], so a negative or
@@ -577,6 +599,9 @@ pub const MACROS: &[&str] = &[
 ///
 /// `Some` with the keyword name, or `None` if `id` is negative or has no entry.
 pub fn keyword_by_id(id: i32) -> Option<String> {
+    if id <= 0 {
+        return None;
+    }
     let index = usize::try_from(id).ok()?;
     KEYWORDS.get(index).map(|value| (*value).to_string())
 }
@@ -615,14 +640,102 @@ pub fn function_by_id(id: i32) -> Option<String> {
 ///
 /// The canonical keyword spelling, or `value` itself when not a known keyword.
 pub fn canonical_keyword(value: &str) -> String {
-    canonical_from_slice(KEYWORDS, value).unwrap_or_else(|| value.to_string())
+    lookup_keyword(value).map_or_else(|| value.to_string(), str::to_string)
+}
+
+/// Resolves a keyword case-insensitively without allocating.
+///
+/// Empty strings are never matched (skipping reserved slot `KEYWORDS[0]`).
+///
+/// # Arguments
+///
+/// * `value` - The candidate keyword identifier.
+///
+/// # Returns
+///
+/// `Some` with the canonical static keyword spelling, or `None` when `value`
+/// is not a known AutoIt keyword.
+/// Compares two strings in ASCII case-insensitive lexicographic order without
+/// allocating.
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
+    for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Binary-searches a table sorted by [`cmp_ignore_ascii_case`].
+fn binary_lookup(sorted: &[&'static str], value: &str) -> Option<&'static str> {
+    sorted
+        .binary_search_by(|candidate| cmp_ignore_ascii_case(candidate, value))
+        .ok()
+        .and_then(|idx| sorted.get(idx).copied())
+}
+
+/// All built-in function names (`FUNCTIONS_BY_ID` + `LEGACY_FUNCTIONS`) sorted
+/// for `O(log N)` zero-allocation ASCII case-insensitive lookup.
+static SORTED_FUNCTIONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut names: Vec<&'static str> = FUNCTIONS_BY_ID
+        .iter()
+        .map(|(_, name)| *name)
+        .chain(LEGACY_FUNCTIONS.iter().copied())
+        .collect();
+    names.sort_by(|a, b| cmp_ignore_ascii_case(a, b));
+    names
+});
+
+/// All macro names (`MACROS` + `LEGACY_MACROS`) sorted for `O(log N)`
+/// zero-allocation ASCII case-insensitive lookup.
+static SORTED_MACROS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut names: Vec<&'static str> = MACROS
+        .iter()
+        .copied()
+        .chain(LEGACY_MACROS.iter().copied())
+        .collect();
+    names.sort_by(|a, b| cmp_ignore_ascii_case(a, b));
+    names
+});
+
+/// All non-empty keyword names sorted for `O(log N)` zero-allocation ASCII
+/// case-insensitive lookup.
+static SORTED_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut names: Vec<&'static str> = KEYWORDS
+        .iter()
+        .copied()
+        .filter(|kw| !kw.is_empty())
+        .collect();
+    names.sort_by(|a, b| cmp_ignore_ascii_case(a, b));
+    names
+});
+
+/// Resolves a keyword case-insensitively without allocating.
+///
+/// Empty strings are never matched (skipping reserved slot `KEYWORDS[0]`).
+///
+/// # Arguments
+///
+/// * `value` - The candidate keyword identifier.
+///
+/// # Returns
+///
+/// `Some` with the canonical static keyword spelling, or `None` when `value`
+/// is not a known AutoIt keyword.
+#[must_use]
+pub fn lookup_keyword(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        return None;
+    }
+    binary_lookup(&SORTED_KEYWORDS, value)
 }
 
 /// Returns canonical function casing for a string-form token.
 ///
-/// Scans [`FUNCTIONS_BY_ID`] for a case-insensitive name match and returns the
-/// table's canonical spelling; if none matches, the input is returned
-/// unchanged.
+/// Looks `value` up case-insensitively in [`FUNCTIONS_BY_ID`] and
+/// [`LEGACY_FUNCTIONS`] and returns the table's canonical spelling; if none
+/// matches, the input is returned unchanged.
 ///
 /// # Arguments
 ///
@@ -633,11 +746,25 @@ pub fn canonical_keyword(value: &str) -> String {
 /// The canonical function spelling, or `value` itself when not a known
 /// function.
 pub fn canonical_function(value: &str) -> String {
-    FUNCTIONS_BY_ID
-        .iter()
-        .find(|(_id, candidate)| candidate.eq_ignore_ascii_case(value))
-        .map(|(_id, candidate)| (*candidate).to_string())
-        .unwrap_or_else(|| value.to_string())
+    lookup_function(value).map_or_else(|| value.to_string(), str::to_string)
+}
+
+/// Resolves a built-in function name case-insensitively without allocating.
+///
+/// # Arguments
+///
+/// * `value` - The candidate built-in function identifier.
+///
+/// # Returns
+///
+/// `Some` with the canonical static function name, or `None` when `value` is
+/// not in [`FUNCTIONS_BY_ID`] or [`LEGACY_FUNCTIONS`].
+#[must_use]
+pub fn lookup_function(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        return None;
+    }
+    binary_lookup(&SORTED_FUNCTIONS, value)
 }
 
 /// Returns canonical macro casing for a string-form token.
@@ -653,27 +780,25 @@ pub fn canonical_function(value: &str) -> String {
 ///
 /// The canonical macro spelling, or `value` itself when not a known macro.
 pub fn canonical_macro(value: &str) -> String {
-    canonical_from_slice(MACROS, value).unwrap_or_else(|| value.to_string())
+    lookup_macro(value).map_or_else(|| value.to_string(), str::to_string)
 }
 
-/// Finds the canonical spelling of `value` within a table of names.
-///
-/// Compares `value` case-insensitively against each entry in `values` and
-/// returns the first match's canonical casing.
+/// Resolves a macro name case-insensitively without allocating.
 ///
 /// # Arguments
 ///
-/// * `values` - The table of canonical names to search.
-/// * `value` - The token to match case-insensitively.
+/// * `value` - The candidate macro name (without the leading `@`).
 ///
 /// # Returns
 ///
-/// `Some` with the matching canonical name, or `None` if no entry matches.
-fn canonical_from_slice(values: &[&str], value: &str) -> Option<String> {
-    values
-        .iter()
-        .find(|candidate| candidate.eq_ignore_ascii_case(value))
-        .map(|candidate| (*candidate).to_string())
+/// `Some` with the canonical static macro name, or `None` when `value` is not
+/// in [`MACROS`] or [`LEGACY_MACROS`].
+#[must_use]
+pub fn lookup_macro(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        return None;
+    }
+    binary_lookup(&SORTED_MACROS, value)
 }
 
 #[cfg(test)]

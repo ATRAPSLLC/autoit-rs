@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.2.0
+
+### Breaking
+
+- Added `ScriptDecodeError::DecompressionFailed`. Code that matches on
+  `ScriptDecodeError` exhaustively needs a new arm. Scripts whose record failed
+  to decompress now report this error. Previously the crate tried to decode the
+  undecompressed bytes as text.
+- Added `ScriptTextEncoding::Windows1252`. Code that matches on
+  `ScriptTextEncoding` exhaustively needs a new arm.
+
+### Fixed
+
+- AU3 record `FILETIME` timestamps (creation and last-write) are now read with
+  the high dword first, which is the order AutoIt stores them in. Earlier
+  versions swapped the two halves and returned meaningless timestamps.
+- Integer tokens now render as signed values, matching AutoIt semantics. For
+  example, `0xFFFFFFFF` renders as `-1`.
+- Token string decoding works for strings longer than `u16::MAX` units, and
+  invalid UTF-16 is decoded lossily instead of failing the whole stream.
+- The tokenizer now accepts streams whose `line_count` header has been
+  inflated (an anti-decompiler trick), as long as the data ends cleanly after
+  a completed line.
+- PE resource name lookup is case-insensitive.
+- When both the PE resource scan and the raw scan find a payload stream, the
+  stream is parsed with the encoding the scan detected instead of always EA06.
+  A stream found by both scans is recorded once, and records from every
+  distinct stream start are now parsed, not just the first.
+- Rendered source now indents `With` / `EndWith` and `Volatile Func` blocks
+  correctly, and keeps property access (`$obj.Prop`) attached to the object.
+- Plain-text scripts that are not valid UTF-8 are decoded as Windows-1252
+  (`ScriptTextEncoding::Windows1252`) instead of having their high bytes
+  replaced with `U+FFFD`.
+
+### Added
+
+- `TokenSpan` and `TokenStream::spans()`: the byte offset, length, and 1-based
+  source line of every token.
+- `Script` provenance accessors: `subtype()`, `is_autoit3_script()`,
+  `encoding()`, `decompression_status()`, and `checksum_valid()`.
+- `AutoItBinary::pe_is_64bit()` reports PE32 vs PE32+. It works even for PEs with
+  no resource directory.
+- `token::tables` is now public. It adds `lookup_keyword`, `lookup_function`,
+  and `lookup_macro` (case-insensitive lookups that don't allocate) and
+  legacy v3.2.x function and macro names used for canonicalization.
+
+### Changed
+
+- Keyword, function, and macro canonicalization uses sorted tables with binary
+  search instead of linear scans.
+- The crate still has no runtime dependencies, and the CI actions are already
+  at their latest major versions.
+
 ## 0.1.2
 
 - Bumped `actions/checkout` from v4 to v7 in the CI and publish workflows. The

@@ -6,7 +6,7 @@
 //! macro names are resolved and case-canonicalized through the lookup tables in
 //! the `tables` submodule.
 
-mod tables;
+pub mod tables;
 
 use crate::{Error, util};
 
@@ -25,11 +25,46 @@ const OPCODE_QUOTED_STRING: u8 = 0x36;
 const OPCODE_RAW_STRING: u8 = 0x37;
 const OPCODE_LINE_END: u8 = 0x7f;
 
+/// Source location of one token in the EA06 binary stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenSpan {
+    offset: usize,
+    len: usize,
+    line: u32,
+}
+
+impl TokenSpan {
+    /// Returns the starting byte offset of the token in the EA06 token stream.
+    #[must_use]
+    pub const fn offset(self) -> usize {
+        self.offset
+    }
+
+    /// Returns the encoded byte length of the token in the EA06 token stream.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    /// Returns whether this span covers zero bytes.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the 1-based logical line number of the token.
+    #[must_use]
+    pub const fn line(self) -> u32 {
+        self.line
+    }
+}
+
 /// Parsed token stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenStream {
     line_count: u32,
     tokens: Vec<Token>,
+    spans: Vec<TokenSpan>,
 }
 
 impl TokenStream {
@@ -53,6 +88,13 @@ impl TokenStream {
     #[must_use]
     pub fn tokens(&self) -> &[Token] {
         self.tokens.as_slice()
+    }
+
+    /// Returns the binary stream span for each token, aligned 1:1 with
+    /// [`Self::tokens`].
+    #[must_use]
+    pub fn spans(&self) -> &[TokenSpan] {
+        self.spans.as_slice()
     }
 
     /// Renders source-like AutoIt text from the token stream.
@@ -161,8 +203,8 @@ impl Token {
             Self::Variable(value) => format!("${value}"),
             Self::Property(value) => format!(".{value}"),
             Self::QuotedString(value) => format!("\"{}\"", value.replace('"', "\"\"")),
-            Self::U32(value) => value.to_string(),
-            Self::U64(value) => value.to_string(),
+            Self::U32(value) => i32::from_ne_bytes(value.to_ne_bytes()).to_string(),
+            Self::U64(value) => i64::from_ne_bytes(value.to_ne_bytes()).to_string(),
             Self::F64(value) => value.to_string(),
             Self::Operator(value) => (*value).to_string(),
             Self::UnknownOpcode(value) => format!("<opcode:{value:#x}>"),
@@ -197,18 +239,40 @@ pub fn parse(data: &[u8]) -> Result<TokenStream, TokenError> {
     let line_count = reader.read_u32_le()?;
     let mut completed_lines = 0u32;
     let mut tokens = Vec::new();
+    let mut spans = Vec::new();
     while completed_lines < line_count {
+        let start = reader.cursor;
+        // Tolerate anti-decompiler inflated `line_count` when EOF falls cleanly
+        // after at least one completed line.
+        if start >= data.len()
+            && completed_lines > 0
+            && matches!(tokens.last(), Some(Token::LineEnd))
+        {
+            break;
+        }
+        let line = completed_lines.saturating_add(1);
         let opcode = reader.read_u8()?;
-        if opcode == OPCODE_LINE_END {
+        let token = if opcode == OPCODE_LINE_END {
             completed_lines = completed_lines
                 .checked_add(1)
                 .ok_or(TokenError::Truncated)?;
-            tokens.push(Token::LineEnd);
+            Token::LineEnd
         } else {
-            tokens.push(read_token(opcode, &mut reader)?);
-        }
+            read_token(opcode, &mut reader)?
+        };
+        let len = reader.cursor.saturating_sub(start);
+        tokens.push(token);
+        spans.push(TokenSpan {
+            offset: start,
+            len,
+            line,
+        });
     }
-    Ok(TokenStream { line_count, tokens })
+    Ok(TokenStream {
+        line_count,
+        tokens,
+        spans,
+    })
 }
 
 /// Decodes a single non-`LineEnd` token from the given opcode.
@@ -287,7 +351,7 @@ fn line_indent(indent: usize, line: &[String]) -> usize {
     match first_line_token(line) {
         Some(
             "Case" | "Else" | "ElseIf" | "WEnd" | "Until" | "Next" | "EndSelect" | "EndSwitch"
-            | "EndFunc" | "EndIf",
+            | "EndFunc" | "EndIf" | "EndWith",
         ) => indent.saturating_sub(1),
         _ => indent,
     }
@@ -317,10 +381,15 @@ fn next_indent(indent: usize, line: &[String]) -> usize {
         // matching `EndIf`, so it must not increase the indentation level.
         Some("If") if last_line_token(line) == Some("Then") => indent.saturating_add(1),
         Some("If") => indent,
-        Some("While" | "Do" | "For" | "Select" | "Switch" | "Func") => indent.saturating_add(1),
-        Some("WEnd" | "Until" | "Next" | "EndSelect" | "EndSwitch" | "EndFunc" | "EndIf") => {
-            indent.saturating_sub(1)
+        Some("While" | "Do" | "For" | "Select" | "Switch" | "Func" | "With") => {
+            indent.saturating_add(1)
         }
+        Some("Volatile") if line.get(1).map(String::as_str) == Some("Func") => {
+            indent.saturating_add(1)
+        }
+        Some(
+            "WEnd" | "Until" | "Next" | "EndSelect" | "EndSwitch" | "EndFunc" | "EndIf" | "EndWith",
+        ) => indent.saturating_sub(1),
         _ => indent,
     }
 }
@@ -372,6 +441,7 @@ fn render_line(line: &[String]) -> String {
         let current = token.as_str();
         if !out.is_empty()
             && !has_no_space_before(current)
+            && !property_attaches(previous, current)
             && !previous.is_some_and(has_no_space_after)
         {
             out.push(' ');
@@ -393,6 +463,18 @@ fn render_line(line: &[String]) -> String {
 /// `true` for `,`, `)`, `]`, `(`, and `[`, which hug the preceding token.
 fn has_no_space_before(token: &str) -> bool {
     matches!(token, "," | ")" | "]" | "(" | "[")
+}
+
+/// Reports whether a property token should attach directly to the preceding
+/// receiver token without an intervening space (e.g. `$obj.Prop`).
+fn property_attaches(previous: Option<&str>, current: &str) -> bool {
+    if !current.starts_with('.') {
+        return false;
+    }
+    let Some(prev) = previous else {
+        return false;
+    };
+    prev.starts_with('$') || prev.starts_with('.') || matches!(prev, ")" | "]")
 }
 
 /// Reports whether no space should follow this token when rendering a line.
@@ -578,15 +660,16 @@ impl<'a> TokenReader<'a> {
         // allocation; the loop below still fails with `Truncated` once the bytes
         // run out. For a well-formed string the units are all present, so the
         // bound never under-reserves. Mirrors the cap the JB decompressor applies.
+        let key16 = (key & 0xffff) as u16;
         let max_units = self.data.len().saturating_sub(self.cursor) / 2;
         let mut units = Vec::with_capacity(char_count.min(max_units));
         for _ in 0..char_count {
             let raw = util::read_u16_le(self.data, self.cursor).ok_or(TokenError::Truncated)?;
             self.cursor = self.cursor.checked_add(2).ok_or(TokenError::Truncated)?;
-            let decoded = raw ^ u16::try_from(key).map_err(|_err| TokenError::BadString)?;
+            let decoded = raw ^ key16;
             units.push(decoded);
         }
-        String::from_utf16(units.as_slice()).map_err(|_err| TokenError::BadString)
+        Ok(String::from_utf16_lossy(units.as_slice()))
     }
 }
 
@@ -1184,6 +1267,151 @@ mod tests {
             stream.render_source(),
             "If $x Then $x = 1\r\n$y = 2\r\n".to_string(),
             "render",
+        )
+    }
+
+    #[test]
+    fn parses_string_longer_than_u16_max() -> Result<(), String> {
+        let large = "A".repeat(70_000);
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.push(OPCODE_QUOTED_STRING);
+        let key = u32::try_from(large.len()).map_err(|err| err.to_string())?;
+        let key16 = (key & 0xffff) as u16;
+        data.extend_from_slice(&key.to_le_bytes());
+        for unit in large.encode_utf16() {
+            data.extend_from_slice(&(unit ^ key16).to_le_bytes());
+        }
+        data.push(OPCODE_LINE_END);
+
+        let stream = parse(data.as_slice()).map_err(|err| format!("{err:?}"))?;
+        check_eq(stream.tokens().len(), 2, "token count")?;
+        check_eq(stream.spans().len(), 2, "span count")?;
+        check_eq(
+            stream.tokens().first(),
+            Some(&Token::QuotedString(large)),
+            "decoded string",
+        )?;
+        check_eq(
+            stream
+                .spans()
+                .first()
+                .map(|span| (span.offset(), span.line())),
+            Some((4, 1)),
+            "first span",
+        )
+    }
+
+    #[test]
+    fn renders_property_attachment_and_with_indentation() -> Result<(), String> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&3u32.to_le_bytes());
+        // With $obj
+        data.push(OPCODE_KEYWORD_ID);
+        data.extend_from_slice(&37i32.to_le_bytes());
+        data.push(OPCODE_VARIABLE_STRING);
+        append_xored_string(&mut data, "obj")?;
+        data.push(OPCODE_LINE_END);
+        // $obj.Prop = .Val
+        data.push(OPCODE_VARIABLE_STRING);
+        append_xored_string(&mut data, "obj")?;
+        data.push(OPCODE_PROPERTY_STRING);
+        append_xored_string(&mut data, "Prop")?;
+        data.push(0x41);
+        data.push(OPCODE_PROPERTY_STRING);
+        append_xored_string(&mut data, "Val")?;
+        data.push(OPCODE_LINE_END);
+        // EndWith
+        data.push(OPCODE_KEYWORD_ID);
+        data.extend_from_slice(&38i32.to_le_bytes());
+        data.push(OPCODE_LINE_END);
+
+        let stream = parse(data.as_slice()).map_err(|err| format!("{err:?}"))?;
+        check_eq(
+            stream.render_source(),
+            "With $obj\r\n\t$obj.Prop = .Val\r\nEndWith\r\n".to_string(),
+            "render",
+        )?;
+        check_eq(
+            stream.spans().last().map(|span| span.line()),
+            Some(3),
+            "last span line",
+        )
+    }
+
+    #[test]
+    fn table_lookups_match_canonical_names() -> Result<(), String> {
+        check_eq(tables::lookup_keyword(""), None, "empty keyword")?;
+        check_eq(tables::lookup_keyword("endif"), Some("EndIf"), "keyword")?;
+        check_eq(
+            tables::lookup_function("msgbox"),
+            Some("MsgBox"),
+            "function",
+        )?;
+        check_eq(
+            tables::lookup_function("adlibenable"),
+            Some("AdlibEnable"),
+            "legacy function",
+        )?;
+        check_eq(tables::lookup_macro("crlf"), Some("CRLF"), "macro")?;
+        check_eq(
+            tables::lookup_macro("unicode"),
+            Some("Unicode"),
+            "legacy macro",
+        )
+    }
+
+    #[test]
+    fn renders_signed_i32_and_volatile_func_and_tolerates_inflated_line_count() -> Result<(), String>
+    {
+        let mut data = Vec::new();
+        // Inflated line_count = 99, only 3 actual lines.
+        data.extend_from_slice(&99u32.to_le_bytes());
+        // Volatile Func Foo()
+        data.push(OPCODE_KEYWORD_STRING);
+        append_xored_string(&mut data, "Volatile")?;
+        data.push(OPCODE_KEYWORD_STRING);
+        append_xored_string(&mut data, "Func")?;
+        data.push(OPCODE_BARE_STRING);
+        append_xored_string(&mut data, "Foo")?;
+        data.push(0x47); // (
+        data.push(0x48); // )
+        data.push(OPCODE_LINE_END);
+        // Return -91 (encoded as 0xFFFFFFA5u32)
+        data.push(OPCODE_KEYWORD_STRING);
+        append_xored_string(&mut data, "Return")?;
+        data.push(OPCODE_U32);
+        data.extend_from_slice(&0xffff_ffa5u32.to_le_bytes());
+        data.push(OPCODE_LINE_END);
+        // EndFunc
+        data.push(OPCODE_KEYWORD_STRING);
+        append_xored_string(&mut data, "EndFunc")?;
+        data.push(OPCODE_LINE_END);
+
+        let stream = parse(data.as_slice()).map_err(|err| format!("{err:?}"))?;
+        check_eq(
+            stream.render_source(),
+            "Volatile Func Foo()\r\n\tReturn -91\r\nEndFunc\r\n".to_string(),
+            "render",
+        )
+    }
+
+    #[test]
+    fn decodes_unpaired_utf16_surrogate_lossily() -> Result<(), String> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.push(OPCODE_QUOTED_STRING);
+        // Length 2: 'A' (0x0041) and unpaired high surrogate 0xD800, XORed with key 2.
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&(0x0041u16 ^ 2u16).to_le_bytes());
+        data.extend_from_slice(&(0xd800u16 ^ 2u16).to_le_bytes());
+        data.push(OPCODE_LINE_END);
+
+        let stream = parse(data.as_slice()).map_err(|err| format!("{err:?}"))?;
+        check_eq(
+            stream.tokens().first(),
+            Some(&Token::QuotedString("A\u{FFFD}".to_string())),
+            "lossy utf16",
         )
     }
 
